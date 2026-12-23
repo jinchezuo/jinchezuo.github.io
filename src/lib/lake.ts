@@ -1,6 +1,7 @@
 export type LakeHandle = {
   destroy: () => void
   injectAtClient: (clientX: number, clientY: number, strength: number) => void
+  injectMoveAtClient: (clientX: number, clientY: number, strength: number) => void
   getFps: () => number
 }
 
@@ -15,11 +16,15 @@ type Particle = {
 const MAX_DPR = 2
 const GRID_W = 192
 const GRID_H = 128
+const GRID_CELLS = GRID_W * GRID_H
 const DESKTOP_PARTICLE_CAP = 1200
 const MOBILE_PARTICLE_CAP = 640
-const DISPLACE = 0.28
-const CREST_GAIN = 0.16
+const DISPLACE = 0.2
+const CREST_GAIN = 0.12
 const HEIGHT_CONTRAST = 118
+const DAMPING = 0.968
+const MOVE_GAIN = 0.5
+const CLICK_GAIN = 0.56
 
 function compile(gl: WebGLRenderingContext, type: number, source: string) {
   const shader = gl.createShader(type)
@@ -59,15 +64,36 @@ varying vec2 v_uv;
 uniform sampler2D u_image;
 uniform sampler2D u_height;
 uniform vec2 u_texel;
+uniform vec2 u_viewSize;
+uniform float u_imgAspect;
+uniform float u_portrait;
 uniform float u_displace;
 uniform float u_crest;
+
+vec2 coverUv(vec2 uv) {
+  float viewAspect = u_viewSize.x / max(u_viewSize.y, 1.0);
+  vec2 sampleUv = uv;
+  if (viewAspect < u_imgAspect) {
+    sampleUv.x = (uv.x - 0.5) * (viewAspect / u_imgAspect) + 0.5;
+  } else if (viewAspect > u_imgAspect) {
+    sampleUv.y = (uv.y - 0.5) * (u_imgAspect / viewAspect) + 0.5;
+  }
+  return sampleUv;
+}
+
 void main() {
   float hL = texture2D(u_height, v_uv - vec2(u_texel.x, 0.0)).r;
   float hR = texture2D(u_height, v_uv + vec2(u_texel.x, 0.0)).r;
   float hD = texture2D(u_height, v_uv - vec2(0.0, u_texel.y)).r;
   float hU = texture2D(u_height, v_uv + vec2(0.0, u_texel.y)).r;
   vec2 grad = vec2(hR - hL, hU - hD);
-  vec2 uv = clamp(v_uv + grad * u_displace, 0.001, 0.999);
+  vec2 disp = grad * u_displace;
+  if (u_portrait > 0.5) {
+    disp.x *= u_viewSize.y / max(u_viewSize.x, 1.0);
+  }
+  vec2 screenUv = clamp(v_uv + disp, 0.001, 0.999);
+  vec2 uv = u_portrait > 0.5 ? coverUv(screenUv) : screenUv;
+  uv = clamp(uv, 0.001, 0.999);
   vec3 color = texture2D(u_image, uv).rgb;
   float height = texture2D(u_height, v_uv).r;
   float crest = clamp((height - 0.5) * 2.4, 0.0, 1.0);
@@ -135,9 +161,11 @@ export function createLake(
   ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE)
   ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE)
 
-  let current = new Float32Array(GRID_W * GRID_H)
-  let previous = new Float32Array(GRID_W * GRID_H)
-  const heightBytes = new Uint8Array(GRID_W * GRID_H)
+  let gridW = GRID_W
+  let gridH = GRID_H
+  let current = new Float32Array(gridW * gridH)
+  let previous = new Float32Array(gridW * gridH)
+  let heightBytes = new Uint8Array(gridW * gridH)
 
   const mobile = Math.min(window.innerWidth, window.innerHeight) < 720
   const particleCap =
@@ -171,9 +199,14 @@ export function createLake(
   let frames = 0
   let fpsStamp = performance.now()
   let last = performance.now()
+  let lastMoveU: number | null = null
+  let lastMoveV: number | null = null
+  let lastMoveT = 0
   let dpr = 1
   let cssW = 1
   let cssH = 1
+  let imgAspect = 3240 / 2160
+  let portrait = false
   let particleCount = particleCap
   let slowFrames = 0
 
@@ -189,31 +222,70 @@ export function createLake(
     ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE)
     ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE)
     ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGB, ctx.RGB, ctx.UNSIGNED_BYTE, image)
+    ctx.pixelStorei(ctx.UNPACK_FLIP_Y_WEBGL, 0)
   }
-  image.onload = uploadImage
+  image.onload = () => {
+    if (image.naturalWidth > 0 && image.naturalHeight > 0) {
+      imgAspect = image.naturalWidth / image.naturalHeight
+    }
+    uploadImage()
+  }
   image.src = imageUrl
-  if (image.complete && image.naturalWidth > 0) uploadImage()
+  if (image.complete && image.naturalWidth > 0) {
+    imgAspect = image.naturalWidth / image.naturalHeight
+    uploadImage()
+  }
+
+  function chooseGrid(width: number, height: number) {
+    if (width >= height) return { w: GRID_W, h: GRID_H }
+    const cell = Math.sqrt((width * height) / GRID_CELLS)
+    let w = Math.max(48, Math.round(width / cell))
+    let h = Math.max(48, Math.round(height / cell))
+    while (w * h > GRID_CELLS && (w > 48 || h > 48)) {
+      if (w / width > h / height) w -= 1
+      else h -= 1
+    }
+    return { w, h }
+  }
+
+  function resizeGrid(nextW: number, nextH: number) {
+    if (nextW === gridW && nextH === gridH) return
+    gridW = nextW
+    gridH = nextH
+    current = new Float32Array(gridW * gridH)
+    previous = new Float32Array(gridW * gridH)
+    heightBytes = new Uint8Array(gridW * gridH)
+  }
 
   function resize() {
     const rect = canvas.getBoundingClientRect()
     cssW = Math.max(1, rect.width)
     cssH = Math.max(1, rect.height)
+    portrait = cssW < cssH
+    const next = chooseGrid(cssW, cssH)
+    resizeGrid(next.w, next.h)
     dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR)
     canvas.width = Math.round(cssW * dpr)
     canvas.height = Math.round(cssH * dpr)
     ctx.viewport(0, 0, canvas.width, canvas.height)
+    canvas.dataset.lakeCols = String(gridW)
+    canvas.dataset.lakeRows = String(gridH)
+    canvas.dataset.lakeViewAspect = (cssW / cssH).toFixed(4)
+    canvas.dataset.lakeImgAspect = imgAspect.toFixed(4)
+    canvas.dataset.lakePortrait = portrait ? "1" : "0"
+    canvas.dataset.lakeCss = `${Math.round(cssW)}x${Math.round(cssH)}`
   }
 
   function idx(x: number, y: number) {
-    return y * GRID_W + x
+    return y * gridW + x
   }
 
   function inject(u: number, v: number, strength: number, radius: number) {
-    const cx = u * (GRID_W - 1)
-    const cy = (1 - v) * (GRID_H - 1)
+    const cx = u * (gridW - 1)
+    const cy = (1 - v) * (gridH - 1)
     const r = Math.max(2, radius)
-    for (let y = Math.max(1, Math.floor(cy - r)); y <= Math.min(GRID_H - 2, Math.ceil(cy + r)); y++) {
-      for (let x = Math.max(1, Math.floor(cx - r)); x <= Math.min(GRID_W - 2, Math.ceil(cx + r)); x++) {
+    for (let y = Math.max(1, Math.floor(cy - r)); y <= Math.min(gridH - 2, Math.ceil(cy + r)); y++) {
+      for (let x = Math.max(1, Math.floor(cx - r)); x <= Math.min(gridW - 2, Math.ceil(cx + r)); x++) {
         const dx = x - cx
         const dy = y - cy
         const d = Math.hypot(dx, dy)
@@ -224,10 +296,75 @@ export function createLake(
     }
   }
 
+  function injectParting(
+    u: number,
+    v: number,
+    dirU: number,
+    dirV: number,
+    strength: number
+  ) {
+    const cx = u * (gridW - 1)
+    const cy = (1 - v) * (gridH - 1)
+    let dirX = dirU
+    let dirY = -dirV
+    if (portrait) {
+      const px = dirU * cssW
+      const py = dirV * cssH
+      const plen = Math.hypot(px, py) || 1
+      dirX = px / plen
+      dirY = -py / plen
+    }
+    const rAlong = 4.6
+    const rAcross = 6.4
+    const reach = Math.ceil(rAcross + 1)
+    for (let y = Math.max(1, Math.floor(cy - reach)); y <= Math.min(gridH - 2, Math.ceil(cy + reach)); y++) {
+      for (let x = Math.max(1, Math.floor(cx - reach)); x <= Math.min(gridW - 2, Math.ceil(cx + reach)); x++) {
+        const dx = x - cx
+        const dy = y - cy
+        const along = dx * dirX + dy * dirY
+        const across = -dx * dirY + dy * dirX
+        const nd = Math.hypot(along / rAlong, across / rAcross)
+        if (nd > 1) continue
+        const envelope = Math.cos(nd * Math.PI * 0.5)
+        const acrossN = across / rAcross
+        const trough = Math.exp(-acrossN * acrossN * 4.4)
+        const ridge = Math.exp(-((Math.abs(acrossN) - 0.5) ** 2) * 16)
+        const amp = strength * envelope * (-0.7 * trough + 0.42 * ridge)
+        const i = idx(x, y)
+        current[i] += amp
+        previous[i] += amp * 0.88
+      }
+    }
+  }
+
+  function injectStroke(
+    fromU: number,
+    fromV: number,
+    toU: number,
+    toV: number,
+    dirU: number,
+    dirV: number,
+    rect: DOMRect,
+    strength: number
+  ) {
+    const distPx = Math.hypot((toU - fromU) * rect.width, (toV - fromV) * rect.height)
+    const steps = Math.max(1, Math.ceil(distPx / 7))
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps
+      injectParting(
+        fromU + (toU - fromU) * t,
+        fromV + (toV - fromV) * t,
+        dirU,
+        dirV,
+        strength
+      )
+    }
+  }
+
   function step() {
     const next = previous
-    for (let y = 1; y < GRID_H - 1; y++) {
-      for (let x = 1; x < GRID_W - 1; x++) {
+    for (let y = 1; y < gridH - 1; y++) {
+      for (let x = 1; x < gridW - 1; x++) {
         const i = idx(x, y)
         const value =
           (current[idx(x - 1, y)] +
@@ -236,7 +373,7 @@ export function createLake(
             current[idx(x, y + 1)]) *
             0.5 -
           previous[i]
-        next[i] = value * 0.978
+        next[i] = value * DAMPING
       }
     }
     previous = current
@@ -248,12 +385,13 @@ export function createLake(
       )
     }
     ctx.bindTexture(ctx.TEXTURE_2D, heightTex)
+    ctx.pixelStorei(ctx.UNPACK_FLIP_Y_WEBGL, 0)
     ctx.texImage2D(
       ctx.TEXTURE_2D,
       0,
       ctx.LUMINANCE,
-      GRID_W,
-      GRID_H,
+      gridW,
+      gridH,
       0,
       ctx.LUMINANCE,
       ctx.UNSIGNED_BYTE,
@@ -262,8 +400,8 @@ export function createLake(
   }
 
   function sampleHeight(u: number, v: number) {
-    const x = Math.max(1, Math.min(GRID_W - 2, Math.round(u * (GRID_W - 1))))
-    const y = Math.max(1, Math.min(GRID_H - 2, Math.round((1 - v) * (GRID_H - 1))))
+    const x = Math.max(1, Math.min(gridW - 2, Math.round(u * (gridW - 1))))
+    const y = Math.max(1, Math.min(gridH - 2, Math.round((1 - v) * (gridH - 1))))
     return current[idx(x, y)]
   }
 
@@ -281,7 +419,7 @@ export function createLake(
       const crest = Math.max(0, h)
       if (crest < 0.008 && p.density < 0.42) continue
       posData[count * 2] = u * 2 - 1
-      posData[count * 2 + 1] = v * 2 - 1
+      posData[count * 2 + 1] = 1 - v * 2
       sizeData[count] = (p.size + crest * 10) * dpr
       brightData[count] = Math.min(1, 0.42 + crest * 1.8 + p.density * 0.2)
       count++
@@ -325,7 +463,10 @@ export function createLake(
     ctx.activeTexture(ctx.TEXTURE1)
     ctx.bindTexture(ctx.TEXTURE_2D, heightTex)
     ctx.uniform1i(ctx.getUniformLocation(bgProg, "u_height"), 1)
-    ctx.uniform2f(ctx.getUniformLocation(bgProg, "u_texel"), 1 / GRID_W, 1 / GRID_H)
+    ctx.uniform2f(ctx.getUniformLocation(bgProg, "u_texel"), 1 / gridW, 1 / gridH)
+    ctx.uniform2f(ctx.getUniformLocation(bgProg, "u_viewSize"), cssW, cssH)
+    ctx.uniform1f(ctx.getUniformLocation(bgProg, "u_imgAspect"), imgAspect)
+    ctx.uniform1f(ctx.getUniformLocation(bgProg, "u_portrait"), portrait ? 1 : 0)
     ctx.uniform1f(ctx.getUniformLocation(bgProg, "u_displace"), DISPLACE)
     ctx.uniform1f(ctx.getUniformLocation(bgProg, "u_crest"), CREST_GAIN)
     ctx.drawArrays(ctx.TRIANGLE_STRIP, 0, 4)
@@ -345,10 +486,11 @@ export function createLake(
       slowFrames = 0
     }
     const t = now * 0.001
-    for (let y = 2; y < GRID_H - 2; y += 3) {
-      for (let x = 2; x < GRID_W - 2; x += 3) {
+    const ambient = 0.007
+    for (let y = 2; y < gridH - 2; y += 3) {
+      for (let x = 2; x < gridW - 2; x += 3) {
         current[idx(x, y)] +=
-          Math.sin(x * 0.11 + t * 1.7) * Math.cos(y * 0.09 - t * 1.3) * 0.012
+          Math.sin(x * 0.11 + t * 1.7) * Math.cos(y * 0.09 - t * 1.3) * ambient
       }
     }
     step()
@@ -362,11 +504,19 @@ export function createLake(
   }
 
   const onResize = () => resize()
+  const onOrient = () => {
+    resize()
+    window.setTimeout(resize, 250)
+  }
   const onVis = () => {
     visible = !document.hidden
   }
   window.addEventListener("resize", onResize)
+  window.addEventListener("orientationchange", onOrient)
+  window.visualViewport?.addEventListener("resize", onResize)
   document.addEventListener("visibilitychange", onVis)
+  const canvasRo = new ResizeObserver(onResize)
+  canvasRo.observe(canvas)
   const io = new IntersectionObserver((entries) => {
     visible = entries.some((entry) => entry.isIntersecting) && !document.hidden
   })
@@ -380,7 +530,10 @@ export function createLake(
       running = false
       cancelAnimationFrame(raf)
       window.removeEventListener("resize", onResize)
+      window.removeEventListener("orientationchange", onOrient)
+      window.visualViewport?.removeEventListener("resize", onResize)
       document.removeEventListener("visibilitychange", onVis)
+      canvasRo.disconnect()
       io.disconnect()
     },
     injectAtClient(clientX, clientY, strength) {
@@ -388,7 +541,49 @@ export function createLake(
       const u = (clientX - rect.left) / rect.width
       const v = (clientY - rect.top) / rect.height
       if (u < 0 || v < 0 || u > 1 || v > 1) return
-      inject(u, v, strength, strength > 0.4 ? 10 : 5)
+      inject(u, v, strength * CLICK_GAIN, strength > 0.4 ? 8 : 5)
+    },
+    injectMoveAtClient(clientX, clientY, strength) {
+      const rect = canvas.getBoundingClientRect()
+      const u = (clientX - rect.left) / rect.width
+      const v = (clientY - rect.top) / rect.height
+      if (u < 0 || v < 0 || u > 1 || v > 1) {
+        lastMoveU = null
+        lastMoveV = null
+        lastMoveT = 0
+        return
+      }
+      const now = performance.now()
+      if (lastMoveU == null || lastMoveV == null) {
+        lastMoveU = u
+        lastMoveV = v
+        lastMoveT = now
+        inject(u, v, strength * MOVE_GAIN * 0.45, 4)
+        return
+      }
+      const fromU = lastMoveU
+      const fromV = lastMoveV
+      const dirU = u - fromU
+      const dirV = v - fromV
+      const len = Math.hypot(dirU, dirV)
+      const distPx = Math.hypot(dirU * rect.width, dirV * rect.height)
+      const dt = Math.max(8, now - (lastMoveT || now))
+      lastMoveU = u
+      lastMoveV = v
+      lastMoveT = now
+      if (len < 0.0012) return
+      const speed = distPx / dt
+      const speedGain = Math.min(1.12, Math.max(0.42, 0.5 + speed * 0.28))
+      injectStroke(
+        fromU,
+        fromV,
+        u,
+        v,
+        dirU / len,
+        dirV / len,
+        rect,
+        strength * MOVE_GAIN * speedGain
+      )
     },
     getFps() {
       return fps

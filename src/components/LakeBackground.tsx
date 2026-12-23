@@ -23,10 +23,10 @@ export function LakeBackground({ src, reducedMotion }: LakeBackgroundProps) {
     }
 
     const onMove = (event: PointerEvent) => {
-      lakeRef.current?.injectAtClient(event.clientX, event.clientY, 0.16)
+      lakeRef.current?.injectMoveAtClient(event.clientX, event.clientY, 0.16)
     }
     const onDown = (event: PointerEvent) => {
-      lakeRef.current?.injectAtClient(event.clientX, event.clientY, 0.72)
+      lakeRef.current?.injectAtClient(event.clientX, event.clientY, 0.46)
     }
     window.addEventListener("pointermove", onMove)
     window.addEventListener("pointerdown", onDown)

@@ -6,7 +6,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react"
-import { squirclePath, supportsCornerShapeSquircle } from "@/lib/squircle"
+import { squirclePath } from "@/lib/squircle"
 
 type SquircleFrameProps = {
   radius?: number
@@ -19,6 +19,44 @@ type SquircleFrameProps = {
   children: ReactNode
 }
 
+function useElementSize<T extends HTMLElement>() {
+  const ref = useRef<T>(null)
+  const [size, setSize] = useState({ w: 0, h: 0 })
+
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const update = () => {
+      const rect = el.getBoundingClientRect()
+      setSize({
+        w: Math.max(1, rect.width),
+        h: Math.max(1, rect.height),
+      })
+    }
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
+  return { ref, size }
+}
+
+function insetSquirclePath(
+  width: number,
+  height: number,
+  radius: number,
+  cornerSmoothing: number,
+  inset: number
+) {
+  return squirclePath({
+    width: Math.max(1, width - inset * 2),
+    height: Math.max(1, height - inset * 2),
+    radius: Math.max(0, radius - inset),
+    cornerSmoothing,
+  })
+}
+
 export function SquircleFrame({
   radius = 24,
   cornerSmoothing = 0.6,
@@ -29,77 +67,54 @@ export function SquircleFrame({
   shadow = "0 18px 40px rgba(8, 18, 32, 0.28)",
   children,
 }: SquircleFrameProps) {
-  const wrapRef = useRef<HTMLDivElement>(null)
+  const { ref: wrapRef, size } = useElementSize<HTMLDivElement>()
   const clipId = useId().replace(/:/g, "")
-  const [size, setSize] = useState({ w: 0, h: 0 })
-  const [nativeSquircle, setNativeSquircle] = useState(false)
-
-  useEffect(() => {
-    setNativeSquircle(supportsCornerShapeSquircle())
-  }, [])
-
-  useEffect(() => {
-    const el = wrapRef.current
-    if (!el) return
-    const update = () => {
-      const rect = el.getBoundingClientRect()
-      setSize({
-        w: Math.max(1, Math.round(rect.width)),
-        h: Math.max(1, Math.round(rect.height)),
-      })
-    }
-    update()
-    const observer = new ResizeObserver(update)
-    observer.observe(el)
-    return () => observer.disconnect()
-  }, [])
-
   const innerRadius = Math.max(0, radius - padding)
-  const path = squirclePath({
+  const outerPath = squirclePath({
     width: size.w,
     height: size.h,
     radius,
     cornerSmoothing,
   })
+  const innerW = Math.max(1, size.w - padding * 2)
+  const innerH = Math.max(1, size.h - padding * 2)
   const innerPath = squirclePath({
-    width: Math.max(1, size.w - padding * 2),
-    height: Math.max(1, size.h - padding * 2),
+    width: innerW,
+    height: innerH,
     radius: innerRadius,
     cornerSmoothing,
   })
-
-  const fallbackRadius = `${radius}px`
-  const nativeRadius = `${radius * 1.6}px`
-  const useClip = !nativeSquircle && path.length > 0
+  const strokeInset = borderWidth / 2
+  const strokePath = insetSquirclePath(
+    size.w,
+    size.h,
+    radius,
+    cornerSmoothing,
+    strokeInset
+  )
+  const ready = size.w > 1 && size.h > 1 && outerPath.length > 0
 
   const frameStyle: CSSProperties = {
-    borderRadius: fallbackRadius,
+    position: "relative",
+    overflow: "hidden",
+    aspectRatio: "1 / 1",
     padding,
     filter: `drop-shadow(${shadow})`,
-  }
-
-  if (nativeSquircle) {
-    Object.assign(frameStyle, {
-      borderRadius: nativeRadius,
-      cornerShape: "squircle",
-    } as CSSProperties)
-  } else if (useClip) {
-    frameStyle.clipPath = `url(#${clipId}-outer)`
-    frameStyle.borderRadius = fallbackRadius
+    clipPath: ready ? `url(#${clipId}-outer)` : undefined,
   }
 
   return (
     <div
       ref={wrapRef}
       className={className}
-      style={{ position: "relative", ...frameStyle }}
+      style={frameStyle}
       data-squircle="frame"
     >
-      {useClip ? (
+      {ready ? (
         <svg width="0" height="0" aria-hidden="true" className="absolute">
           <defs>
             <clipPath id={`${clipId}-outer`} clipPathUnits="userSpaceOnUse">
-              <path d={path} />
+              <path d={outerPath} />
             </clipPath>
             <clipPath id={`${clipId}-inner`} clipPathUnits="userSpaceOnUse">
               <path d={innerPath} />
@@ -109,30 +124,22 @@ export function SquircleFrame({
       ) : null}
       <div
         className="relative h-full w-full overflow-hidden"
-        style={
-          nativeSquircle
-            ? ({
-                borderRadius: `${innerRadius * 1.6}px`,
-                cornerShape: "squircle",
-              } as CSSProperties)
-            : useClip
-              ? { clipPath: `url(#${clipId}-inner)` }
-              : { borderRadius: `${innerRadius}px` }
-        }
+        style={ready ? { clipPath: `url(#${clipId}-inner)` } : undefined}
       >
         {children}
       </div>
-      {path ? (
+      {ready ? (
         <svg
           className="pointer-events-none absolute inset-0 h-full w-full"
-          viewBox={`0 0 ${size.w || 1} ${size.h || 1}`}
+          viewBox={`0 0 ${size.w} ${size.h}`}
           aria-hidden="true"
         >
           <path
-            d={path}
+            d={strokePath}
             fill="none"
             stroke={borderColor}
             strokeWidth={borderWidth}
+            transform={`translate(${strokeInset} ${strokeInset})`}
           />
         </svg>
       ) : null}
@@ -161,39 +168,23 @@ export function SquircleImage({
   className,
   imgClassName,
 }: SquircleImageProps) {
-  const wrapRef = useRef<HTMLElement>(null)
+  const { ref: wrapRef, size } = useElementSize<HTMLElement>()
   const clipId = useId().replace(/:/g, "")
-  const [size, setSize] = useState({ w: 0, h: 0 })
-  const [nativeSquircle, setNativeSquircle] = useState(false)
-
-  useEffect(() => {
-    setNativeSquircle(supportsCornerShapeSquircle())
-  }, [])
-
-  useEffect(() => {
-    const el = wrapRef.current
-    if (!el) return
-    const update = () => {
-      const rect = el.getBoundingClientRect()
-      setSize({
-        w: Math.max(1, Math.round(rect.width)),
-        h: Math.max(1, Math.round(rect.height)),
-      })
-    }
-    update()
-    const observer = new ResizeObserver(update)
-    observer.observe(el)
-    return () => observer.disconnect()
-  }, [])
-
   const path = squirclePath({
     width: size.w,
     height: size.h,
     radius,
     cornerSmoothing,
   })
-  const useClip = !nativeSquircle && path.length > 0
-  const fallbackRadius = `${radius}px`
+  const strokeInset = borderWidth / 2
+  const strokePath = insetSquirclePath(
+    size.w,
+    size.h,
+    radius,
+    cornerSmoothing,
+    strokeInset
+  )
+  const ready = size.w > 1 && size.h > 1 && path.length > 0
 
   return (
     <figure
@@ -203,13 +194,13 @@ export function SquircleImage({
       style={{
         position: "relative",
         margin: 0,
-        borderRadius: nativeSquircle ? `${radius * 1.6}px` : fallbackRadius,
-        ...(nativeSquircle ? ({ cornerShape: "squircle" } as CSSProperties) : null),
-        ...(useClip ? { clipPath: `url(#${clipId})` } : null),
+        overflow: "hidden",
+        aspectRatio: "1 / 1",
+        clipPath: ready ? `url(#${clipId})` : undefined,
         filter: "drop-shadow(0 10px 24px rgba(8, 18, 32, 0.24))",
       }}
     >
-      {useClip ? (
+      {ready ? (
         <svg width="0" height="0" aria-hidden="true" className="absolute">
           <defs>
             <clipPath id={clipId} clipPathUnits="userSpaceOnUse">
@@ -228,19 +219,21 @@ export function SquircleImage({
           height: "100%",
           objectFit: "cover",
           display: "block",
+          clipPath: ready ? `url(#${clipId})` : undefined,
         }}
       />
-      {path ? (
+      {ready ? (
         <svg
           className="pointer-events-none absolute inset-0 h-full w-full"
-          viewBox={`0 0 ${size.w || 1} ${size.h || 1}`}
+          viewBox={`0 0 ${size.w} ${size.h}`}
           aria-hidden="true"
         >
           <path
-            d={path}
+            d={strokePath}
             fill="none"
             stroke={borderColor}
             strokeWidth={borderWidth}
+            transform={`translate(${strokeInset} ${strokeInset})`}
           />
         </svg>
       ) : null}
