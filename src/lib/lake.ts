@@ -15,6 +15,11 @@ type Particle = {
 const MAX_DPR = 2
 const GRID_W = 192
 const GRID_H = 128
+const DESKTOP_PARTICLE_CAP = 1200
+const MOBILE_PARTICLE_CAP = 640
+const DISPLACE = 0.28
+const CREST_GAIN = 0.16
+const HEIGHT_CONTRAST = 118
 
 function compile(gl: WebGLRenderingContext, type: number, source: string) {
   const shader = gl.createShader(type)
@@ -55,6 +60,7 @@ uniform sampler2D u_image;
 uniform sampler2D u_height;
 uniform vec2 u_texel;
 uniform float u_displace;
+uniform float u_crest;
 void main() {
   float hL = texture2D(u_height, v_uv - vec2(u_texel.x, 0.0)).r;
   float hR = texture2D(u_height, v_uv + vec2(u_texel.x, 0.0)).r;
@@ -63,8 +69,11 @@ void main() {
   vec2 grad = vec2(hR - hL, hU - hD);
   vec2 uv = clamp(v_uv + grad * u_displace, 0.001, 0.999);
   vec3 color = texture2D(u_image, uv).rgb;
-  float crest = clamp(texture2D(u_height, v_uv).r * 1.8, 0.0, 1.0);
-  color += crest * 0.08;
+  float height = texture2D(u_height, v_uv).r;
+  float crest = clamp((height - 0.5) * 2.4, 0.0, 1.0);
+  float trough = clamp((0.5 - height) * 1.8, 0.0, 1.0);
+  color += crest * u_crest;
+  color -= trough * 0.10;
   gl_FragColor = vec4(color, 1.0);
 }
 `
@@ -130,7 +139,9 @@ export function createLake(
   let previous = new Float32Array(GRID_W * GRID_H)
   const heightBytes = new Uint8Array(GRID_W * GRID_H)
 
-  const particleCap = options?.particleCap ?? 1400
+  const mobile = Math.min(window.innerWidth, window.innerHeight) < 720
+  const particleCap =
+    options?.particleCap ?? (mobile ? MOBILE_PARTICLE_CAP : DESKTOP_PARTICLE_CAP)
   const particles: Particle[] = []
   for (let i = 0; i < particleCap; i++) {
     const seed = Math.sin(i * 12.9898) * 43758.5453
@@ -231,7 +242,10 @@ export function createLake(
     previous = current
     current = next
     for (let i = 0; i < current.length; i++) {
-      heightBytes[i] = Math.max(0, Math.min(255, Math.round(current[i] * 90 + 128)))
+      heightBytes[i] = Math.max(
+        0,
+        Math.min(255, Math.round(current[i] * HEIGHT_CONTRAST + 128))
+      )
     }
     ctx.bindTexture(ctx.TEXTURE_2D, heightTex)
     ctx.texImage2D(
@@ -312,7 +326,8 @@ export function createLake(
     ctx.bindTexture(ctx.TEXTURE_2D, heightTex)
     ctx.uniform1i(ctx.getUniformLocation(bgProg, "u_height"), 1)
     ctx.uniform2f(ctx.getUniformLocation(bgProg, "u_texel"), 1 / GRID_W, 1 / GRID_H)
-    ctx.uniform1f(ctx.getUniformLocation(bgProg, "u_displace"), 0.18)
+    ctx.uniform1f(ctx.getUniformLocation(bgProg, "u_displace"), DISPLACE)
+    ctx.uniform1f(ctx.getUniformLocation(bgProg, "u_crest"), CREST_GAIN)
     ctx.drawArrays(ctx.TRIANGLE_STRIP, 0, 4)
     drawParticles()
   }
@@ -328,6 +343,13 @@ export function createLake(
     if (slowFrames > 45 && particleCount > 500) {
       particleCount = Math.max(500, Math.floor(particleCount * 0.75))
       slowFrames = 0
+    }
+    const t = now * 0.001
+    for (let y = 2; y < GRID_H - 2; y += 3) {
+      for (let x = 2; x < GRID_W - 2; x += 3) {
+        current[idx(x, y)] +=
+          Math.sin(x * 0.11 + t * 1.7) * Math.cos(y * 0.09 - t * 1.3) * 0.012
+      }
     }
     step()
     draw()

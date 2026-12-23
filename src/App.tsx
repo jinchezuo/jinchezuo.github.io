@@ -104,11 +104,11 @@ export function App() {
         <LiquidGlass
           className="nav-glass"
           radius={24}
-          scale={22}
+          scale={26}
           aberration={2}
           bevelDepth={12}
-          frost={0.35}
-          tint={0.16}
+          frost={0.42}
+          tint={0.18}
         >
           <nav className="nav" aria-label="Main">
             <a className="nav-brand" href="#top">
@@ -163,10 +163,10 @@ export function App() {
               <LiquidGlass
                 className="cv-glass"
                 radius={999}
-                scale={18}
+                scale={24}
                 aberration={1.5}
                 bevelDepth={10}
-                frost={0.3}
+                frost={0.4}
                 tint={0.2}
               >
                 <a className="btn-primary" href="/assets/Jincheng-Zuo-CV.pdf" download>
@@ -238,10 +238,10 @@ export function App() {
             <LiquidGlass
               className="chat-glass"
               radius={24}
-              scale={20}
+              scale={26}
               aberration={2}
               bevelDepth={12}
-              frost={0.4}
+              frost={0.45}
               tint={0.18}
               contentClassName="chat"
             >
