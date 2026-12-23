@@ -241,11 +241,13 @@ export function createLake(
     const cell = Math.sqrt((width * height) / GRID_CELLS)
     let w = Math.max(48, Math.round(width / cell))
     let h = Math.max(48, Math.round(height / cell))
+    w -= w % 4
+    h -= h % 4
     while (w * h > GRID_CELLS && (w > 48 || h > 48)) {
-      if (w / width > h / height) w -= 1
-      else h -= 1
+      if (w / width > h / height) w -= 4
+      else h -= 4
     }
-    return { w, h }
+    return { w: Math.max(48, w), h: Math.max(48, h) }
   }
 
   function resizeGrid(nextW: number, nextH: number) {
@@ -255,6 +257,11 @@ export function createLake(
     current = new Float32Array(gridW * gridH)
     previous = new Float32Array(gridW * gridH)
     heightBytes = new Uint8Array(gridW * gridH)
+    ctx.bindTexture(ctx.TEXTURE_2D, heightTex)
+    ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MIN_FILTER, ctx.LINEAR)
+    ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MAG_FILTER, ctx.LINEAR)
+    ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE)
+    ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE)
   }
 
   function resize() {
@@ -385,6 +392,7 @@ export function createLake(
       )
     }
     ctx.bindTexture(ctx.TEXTURE_2D, heightTex)
+    ctx.pixelStorei(ctx.UNPACK_ALIGNMENT, 1)
     ctx.pixelStorei(ctx.UNPACK_FLIP_Y_WEBGL, 0)
     ctx.texImage2D(
       ctx.TEXTURE_2D,
@@ -397,6 +405,7 @@ export function createLake(
       ctx.UNSIGNED_BYTE,
       heightBytes
     )
+    ctx.pixelStorei(ctx.UNPACK_ALIGNMENT, 4)
   }
 
   function sampleHeight(u: number, v: number) {
